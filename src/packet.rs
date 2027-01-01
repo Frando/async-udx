@@ -98,10 +98,6 @@ impl PacketSet {
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.packets.len()
-    }
-
     pub fn iter_shared(&self) -> impl IntoIterator<Item = &Packet> {
         self.packets.iter().filter_map(|packet| match packet {
             PacketRef::Shared(packet) => Some(packet.as_ref()),
@@ -265,6 +261,23 @@ impl Packet {
             dest,
             header,
             buf,
+        }
+    }
+
+    /// The same packet, as it stands, for stream `stream_id` at `dest`.
+    pub fn readdressed(&self, dest: SocketAddr, stream_id: u32) -> Self {
+        let header = Header {
+            stream_id,
+            ..self.header.clone()
+        };
+        let packet = Self::new(dest, header, &self.buf.as_slice()[UDX_HEADER_SIZE..]);
+        packet.time_sent.set_millis(self.time_sent.as_millis());
+        Self {
+            skip: self.skip.load(Ordering::SeqCst).into(),
+            waiting: self.waiting.load(Ordering::SeqCst).into(),
+            transmits: self.transmits.load(Ordering::SeqCst).into(),
+            last_transmission: self.last_transmission.load(Ordering::SeqCst).into(),
+            ..packet
         }
     }
 

@@ -11,9 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `UdxStream::change_remote`: move a connected stream to another address, remote stream id and socket,
+  without losing data, as libudx's `udx_stream_change_remote` does. A connection made through a relay
+  can then go on directly.
+
 ### Changed
 
 ### Fixed
+
+- A stream whose socket failed could panic when it sent. It now ends with a `BrokenPipe` error.
 
 ### Removed
 

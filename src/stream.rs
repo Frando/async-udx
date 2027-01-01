@@ -11,7 +11,9 @@ use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc::{UnboundedReceiver as Receiver, UnboundedSender as Sender};
+use tokio::sync::mpsc::{
+    UnboundedReceiver as Receiver, UnboundedSender as Sender, WeakUnboundedSender as WeakSender,
+};
 use tokio::sync::oneshot;
 use tokio::time::Sleep;
 use tracing::{debug, trace, warn};
@@ -24,7 +26,7 @@ use crate::constants::{
 use crate::error::UdxError;
 use crate::mutex::{Mutex, MutexGuard};
 use crate::packet::{Header, IncomingPacket, Packet, PacketRef, PacketSet, read_u32_le};
-use crate::socket::EventIncoming;
+use crate::socket::{EventIncoming, UdxSocket};
 use crate::udp::UdpState;
 
 /// Initial slow-start threshold. Lowered to half the data in flight on every loss.
@@ -107,9 +109,9 @@ impl Future for StreamDriver {
             if let Some(tx) = stream.on_close.take() {
                 tx.send(()).ok();
             }
-            let _ = stream
-                .send_tx
-                .send(EventOutgoing::StreamDropped(stream.local_id));
+            for socket in stream.earlier_sockets.iter().chain([&stream.send_tx]) {
+                let _ = socket.send(EventOutgoing::StreamDropped(stream.local_id));
+            }
             return Poll::Ready(());
         }
 
@@ -129,6 +131,7 @@ pub struct UdxStream(Arc<Mutex<UdxStreamInner>>);
 
 impl UdxStream {
     pub(crate) fn connect(
+        recv_tx: WeakSender<EventIncoming>,
         recv_rx: Receiver<EventIncoming>,
         send_tx: Sender<EventOutgoing>,
         udp_state: Arc<UdpState>,
@@ -138,7 +141,9 @@ impl UdxStream {
     ) -> Self {
         let rto = Duration::from_millis(1000);
         let stream = UdxStreamInner {
+            recv_tx,
             recv_rx,
+            earlier_sockets: Vec::new(),
             remote_id,
             local_id,
             seq: 0,
@@ -180,6 +185,48 @@ impl UdxStream {
         let driver = StreamDriver(stream.clone());
         tokio::task::spawn(driver);
         stream
+    }
+
+    /// Move the stream to another path: from now on it sends from `socket`, to stream `remote_id` at
+    /// `dest`. libudx's `udx_stream_change_remote`, with which a connection made through a relay
+    /// goes on directly once the peers have reached each other.
+    ///
+    /// Nothing is lost or reordered. What was sent the old way and not acked is sent again the new
+    /// way if it does not arrive, so the old path may end at any time. The remote still has to move
+    /// too, as it goes on sending to where it did. Until it has, its packets are received on the
+    /// sockets the stream used before, which stay open for as long as the stream.
+    ///
+    /// If the remote moves first, follow it soon. What it sends to a socket this stream has not used
+    /// is lost until then, and the connection ends if that goes on for too long.
+    ///
+    /// Fails if the stream has ended, or if `socket` has another stream with the same local id.
+    pub fn change_remote(
+        &self,
+        socket: &UdxSocket,
+        dest: SocketAddr,
+        remote_id: u32,
+    ) -> io::Result<()> {
+        // Always the socket's lock first: nothing locks a socket while holding a stream's.
+        let mut socket = socket.0.lock("UdxStream::change_remote socket");
+        let mut stream = self.lock("UdxStream::change_remote");
+        if let Some(error) = &stream.error {
+            return Err(error.clone().into());
+        }
+        let recv_tx = stream.recv_tx.upgrade().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the stream's socket is no longer running",
+            )
+        })?;
+        socket.receive_for(stream.local_id, recv_tx)?;
+        debug!(lid = stream.local_id, rid = stream.remote_id, from = %stream.remote_addr, to = %dest, to_rid = remote_id, "change remote");
+        stream.move_to(
+            socket.send_tx.clone(),
+            socket.udp_state.clone(),
+            dest,
+            remote_id,
+        );
+        Ok(())
     }
 
     pub fn close(&self) -> impl Future<Output = ()> {
@@ -241,7 +288,12 @@ impl AsyncWrite for UdxStream {
 }
 
 pub(crate) struct UdxStreamInner {
+    /// To the socket it sends from.
     send_tx: Sender<EventOutgoing>,
+    /// To the sockets it sent from before [`UdxStream::change_remote`], which still receive for it.
+    earlier_sockets: Vec<Sender<EventOutgoing>>,
+    /// For another socket to receive with. Weak, so that `recv_rx` ends with the sockets.
+    recv_tx: WeakSender<EventIncoming>,
     recv_rx: Receiver<EventIncoming>,
 
     incoming: BTreeMap<u32, IncomingPacket>,
@@ -354,6 +406,44 @@ impl UdxStreamInner {
         Packet::new(dest, header, body)
     }
 
+    /// Send everything from now on with the socket of `send_tx`, to stream `remote_id` at `dest`.
+    fn move_to(
+        &mut self,
+        send_tx: Sender<EventOutgoing>,
+        udp_state: Arc<UdpState>,
+        dest: SocketAddr,
+        remote_id: u32,
+    ) {
+        self.earlier_sockets
+            .retain(|earlier| !earlier.same_channel(&send_tx));
+        let previous = std::mem::replace(&mut self.send_tx, send_tx);
+        if !previous.same_channel(&self.send_tx) {
+            self.earlier_sockets.push(previous);
+        }
+        self.udp_state = udp_state;
+        self.remote_addr = dest;
+        self.remote_id = remote_id;
+
+        // Packets are encoded when created, with the id of the stream they are for.
+        for packet in self.outgoing.values_mut() {
+            *packet = Arc::new(packet.readdressed(dest, remote_id));
+        }
+        self.send_queue = std::mem::take(&mut self.send_queue)
+            .into_iter()
+            .filter_map(|packet| match packet {
+                PacketRef::Owned(packet) => {
+                    Some(PacketRef::Owned(packet.readdressed(dest, remote_id)))
+                }
+                // Not there if it was acked while it waited.
+                PacketRef::Shared(packet) => self
+                    .outgoing
+                    .get(&packet.seq())
+                    .cloned()
+                    .map(PacketRef::Shared),
+            })
+            .collect();
+    }
+
     // fn close(&mut self, reason: CloseReason) {}
 
     /// End the stream with `error`, sending the remote one end packet. Only the first call
@@ -395,7 +485,7 @@ impl UdxStreamInner {
         self.poll_loss_probe(cx)?;
         self.poll_check_timeouts(cx)?;
         self.flush_waiting_packets();
-        self.poll_transmit(cx);
+        self.transmit_queued()?;
         Ok(false)
     }
 
@@ -554,34 +644,39 @@ impl UdxStreamInner {
         }
     }
 
-    fn poll_transmit(&mut self, _cx: &mut Context<'_>) {
+    /// Hand what is queued to the socket, in batches of packets of one size.
+    fn transmit_queued(&mut self) -> io::Result<()> {
         let max_segments = self.udp_state.max_gso_segments().min(MAX_SEGMENTS);
-        let mut segment_size = 0;
-        let mut queue = Vec::new();
+        let mut batch: Vec<PacketRef> = Vec::new();
         while let Some(packet) = self.send_queue.pop_front() {
-            if packet.buf.len() != segment_size || queue.len() == max_segments {
-                if !queue.is_empty() {
-                    let set = PacketSet::new(self.remote_addr, queue, segment_size);
-                    queue = Vec::new();
-                    if let Err(_err) = self.send_tx.send(EventOutgoing::Transmit(set)) {
-                        unimplemented!();
-                    }
-                }
-                segment_size = packet.buf.len();
+            let fits = batch.len() < max_segments
+                && batch
+                    .first()
+                    .is_none_or(|first| first.len() == packet.len());
+            if !fits {
+                self.transmit(std::mem::take(&mut batch))?;
             }
-            queue.push(packet);
+            batch.push(packet);
         }
-        if !queue.is_empty() {
-            let set = PacketSet::new(self.remote_addr, queue, segment_size);
-            let len = set.len();
-            if let Err(_err) = self.send_tx.send(EventOutgoing::Transmit(set)) {
-                warn!(
-                    "failed to send {} packets: send channel to socket closed",
-                    len
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.transmit(batch)
+    }
+
+    /// Hand `packets`, all of one size, to the socket. Fails if the socket has: after
+    /// [`UdxStream::change_remote`], `recv_rx` does not show that, as an earlier socket keeps it open.
+    fn transmit(&self, packets: Vec<PacketRef>) -> io::Result<()> {
+        let segment_size = packets[0].len();
+        let packets = PacketSet::new(self.remote_addr, packets, segment_size);
+        self.send_tx
+            .send(EventOutgoing::Transmit(packets))
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "the stream's socket is no longer running",
                 )
-                // unimplemented!();
-            }
-        }
+            })
     }
 
     fn poll_incoming(&mut self, cx: &mut Context<'_>) -> io::Result<()> {

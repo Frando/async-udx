@@ -79,7 +79,7 @@ pub struct FirstPacket {
 }
 
 #[derive(Clone, Debug)]
-pub struct UdxSocket(Arc<Mutex<UdxSocketInner>>);
+pub struct UdxSocket(pub(crate) Arc<Mutex<UdxSocketInner>>);
 
 impl std::ops::Deref for UdxSocket {
     type Target = Mutex<UdxSocketInner>;
@@ -394,6 +394,7 @@ impl HalfOpenStreamHandle {
             );
             let (recv_tx, recv_rx) = mpsc::unbounded_channel();
             let stream = UdxStream::connect(
+                recv_tx.downgrade(),
                 recv_rx,
                 inner.send_tx.clone(),
                 inner.udp_state.clone(),
@@ -461,7 +462,7 @@ enum MaybeOpenStream {
 pub struct UdxSocketInner {
     socket: Box<dyn Transport>,
     send_rx: Receiver<EventOutgoing>,
-    send_tx: Sender<EventOutgoing>,
+    pub(crate) send_tx: Sender<EventOutgoing>,
     streams: HashMap<u32, MaybeOpenStream>,
     id: UdxSocketId,
     /// Half-open streams, shared with every socket in this one's group.
@@ -469,7 +470,7 @@ pub struct UdxSocketInner {
     outgoing_transmits: VecDeque<Transmit>,
     outgoing_packet_sets: VecDeque<PacketSet>,
     recv_buf: Option<Box<[u8]>>,
-    udp_state: Arc<UdpState>,
+    pub(crate) udp_state: Arc<UdpState>,
     stats: SocketStats,
     has_refs: bool,
     drive_waker: Option<Waker>,
@@ -585,6 +586,7 @@ impl UdxSocketInner {
         );
         let (recv_tx, recv_rx) = mpsc::unbounded_channel();
         let stream = UdxStream::connect(
+            recv_tx.downgrade(),
             recv_rx,
             self.send_tx.clone(),
             self.udp_state.clone(),
@@ -595,6 +597,31 @@ impl UdxSocketInner {
         let handle = StreamHandle { recv_tx };
         self.streams.insert(local_id, MaybeOpenStream::Open(handle));
         Ok(stream)
+    }
+
+    /// Hand packets for stream `local_id` to `recv_tx`, unless another stream has that id here.
+    pub(crate) fn receive_for(
+        &mut self,
+        local_id: u32,
+        recv_tx: Sender<EventIncoming>,
+    ) -> io::Result<()> {
+        let taken_by_another = match self.streams.get(&local_id) {
+            Some(MaybeOpenStream::Open(stream)) => !stream.recv_tx.same_channel(&recv_tx),
+            None => self
+                .half_open
+                .0
+                .lock("UdxSocketInner::receive_for half-open")
+                .contains_key(&local_id),
+        };
+        if taken_by_another {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("the socket already has a stream {local_id}"),
+            ));
+        }
+        self.streams
+            .insert(local_id, MaybeOpenStream::Open(StreamHandle { recv_tx }));
+        Ok(())
     }
 
     fn poll_transmit(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
