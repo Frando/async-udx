@@ -7,6 +7,7 @@ use std::{io, net::SocketAddr, sync::atomic::AtomicUsize};
 use udx_udp::Transmit;
 
 use crate::constants::{UDX_DEFAULT_TTL, UDX_HEADER_SIZE, UDX_MAGIC_BYTE, UDX_VERSION};
+use crate::socket::{FirstPacket, UdxSocketId};
 
 #[derive(Debug)]
 pub struct Dgram {
@@ -96,10 +97,6 @@ impl PacketSet {
             packets,
             segment_size: Some(segment_size),
         }
-    }
-
-    pub fn len(&self) -> usize {
-        self.packets.len()
     }
 
     pub fn iter_shared(&self) -> impl IntoIterator<Item = &Packet> {
@@ -268,6 +265,23 @@ impl Packet {
         }
     }
 
+    /// The same packet, as it stands, for stream `stream_id` at `dest`.
+    pub fn readdressed(&self, dest: SocketAddr, stream_id: u32) -> Self {
+        let header = Header {
+            stream_id,
+            ..self.header.clone()
+        };
+        let packet = Self::new(dest, header, &self.buf.as_slice()[UDX_HEADER_SIZE..]);
+        packet.time_sent.set_millis(self.time_sent.as_millis());
+        Self {
+            skip: self.skip.load(Ordering::SeqCst).into(),
+            waiting: self.waiting.load(Ordering::SeqCst).into(),
+            transmits: self.transmits.load(Ordering::SeqCst).into(),
+            last_transmission: self.last_transmission.load(Ordering::SeqCst).into(),
+            ..packet
+        }
+    }
+
     pub fn seq(&self) -> u32 {
         self.header.seq
     }
@@ -297,6 +311,7 @@ pub(crate) struct IncomingPacket {
     pub buf: Bytes,
     pub read_offset: usize,
     pub from: SocketAddr,
+    pub arrived_on: UdxSocketId,
 }
 
 impl fmt::Debug for IncomingPacket {
@@ -311,6 +326,13 @@ impl fmt::Debug for IncomingPacket {
 }
 
 impl IncomingPacket {
+    /// How it got here.
+    pub fn path(&self) -> FirstPacket {
+        FirstPacket {
+            from: self.from,
+            arrived_on: self.arrived_on,
+        }
+    }
     pub fn ack(&self) -> u32 {
         self.header.ack
     }

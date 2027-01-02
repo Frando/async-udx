@@ -34,6 +34,23 @@ pub struct JsSender {
 impl JsSender {
     /// Send `byte_count` bytes of [`contents`] from stream 1 to stream 1 on `destination_port`.
     pub fn start(destination_port: u16, byte_count: usize) -> Self {
+        Self::run(&[destination_port as usize, byte_count])
+    }
+
+    /// As [`Self::start`], but halfway, move to another socket and to `second_destination_port`.
+    pub fn start_moving(
+        destination_port: u16,
+        byte_count: usize,
+        second_destination_port: u16,
+    ) -> Self {
+        Self::run(&[
+            destination_port as usize,
+            byte_count,
+            second_destination_port as usize,
+        ])
+    }
+
+    fn run(arguments: &[usize]) -> Self {
         static INSTALL: Once = Once::new();
         let js_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/js");
         INSTALL.call_once(|| {
@@ -48,8 +65,7 @@ impl JsSender {
         });
         let mut node = Command::new("node")
             .arg("send.js")
-            .arg(destination_port.to_string())
-            .arg(byte_count.to_string())
+            .args(arguments.iter().map(usize::to_string))
             .current_dir(&js_dir)
             .stdout(Stdio::piped())
             .spawn()
@@ -62,6 +78,11 @@ impl JsSender {
         };
         sender.port = sender.next_number().try_into().unwrap();
         sender
+    }
+
+    /// The port it sends from after [`Self::start_moving`] moved, once it has.
+    pub fn moved_to_port(&mut self) -> u16 {
+        self.next_number().try_into().unwrap()
     }
 
     pub fn stats_when_done(&mut self) -> JsStats {

@@ -43,8 +43,8 @@ async fn stream_close() -> io::Result<()> {
     let close = streama.close();
     assert_eq!(
         streama.stats().inflight_packets,
-        1,
-        "inflight still 1 after send"
+        2,
+        "the message and the end"
     );
 
     // wait until closing is complete == all packages flushed

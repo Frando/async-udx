@@ -23,6 +23,8 @@ use udx::{Transport, UdxSocket};
 
 /// Data packets carry this flag in the third header byte (`UDX_HEADER_DATA`).
 const HEADER_DATA_FLAG: u8 = 1;
+const HEADER_END_FLAG: u8 = 2;
+const HEADER_DESTROY_FLAG: u8 = 16;
 /// And those with selective acks this one (`UDX_HEADER_SACK`).
 const HEADER_SACK_FLAG: u8 = 4;
 /// Payload bytes per data packet (`UDX_MAX_DATA_SIZE`).
@@ -31,7 +33,7 @@ const TRANSFER_BYTES: usize = 1024 * 1024;
 /// Half the shortest retransmit timeout: a transfer that needed one takes longer than this.
 const WITHOUT_A_RETRANSMIT_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Uses a real socket, but silently drops the data packets in `drops`, sent or received: sequence
+/// Uses a real socket, but silently drops the data and end packets in `drops`, sent or received: sequence
 /// number to how many of its transmissions to drop.
 #[derive(Debug)]
 struct DroppingTransport {
@@ -49,7 +51,7 @@ impl DroppingTransport {
 
     /// Whether to drop this datagram, counting it against its sequence number's drops.
     fn should_drop(&self, contents: &[u8]) -> bool {
-        if contents.len() < 20 || contents[2] & HEADER_DATA_FLAG == 0 {
+        if contents.len() < 20 || contents[2] & (HEADER_DATA_FLAG | HEADER_END_FLAG) == 0 {
             return false;
         }
         let seq = u32::from_le_bytes(contents[12..16].try_into().unwrap());
@@ -186,6 +188,65 @@ async fn lost_packets_at_the_end_are_sent_again_by_the_loss_probe() -> io::Resul
     let last = last_seq();
     let elapsed = transfer_dropping((last - 4..=last).map(|seq| (seq, 1)).collect()).await?;
     assert_no_retransmit_timeout("the last five packets lost", elapsed);
+    Ok(())
+}
+
+/// The stream is dropped right after writing. Its end overtakes lost data, or is lost itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn everything_arrives_before_the_end_of_a_dropped_stream() -> io::Result<()> {
+    let end = last_seq() + 1;
+    for lost in [vec![end - 1], vec![end], vec![end - 2, end]] {
+        let drops = lost.iter().map(|seq| (*seq, 1)).collect();
+        let sender = UdxSocket::with_transport(DroppingTransport::bind(drops)?);
+        let receiver = UdxSocket::bind("127.0.0.1:0")?;
+        let mut sending = sender.connect(receiver.local_addr()?, 1, 2)?;
+        let mut receiving = receiver.connect(sender.local_addr()?, 2, 1)?;
+        let message = vec![7; TRANSFER_BYTES];
+        let write = {
+            let message = message.clone();
+            tokio::spawn(async move { sending.write_all(&message).await })
+        };
+        let mut received = Vec::new();
+        let read = receiving.read_to_end(&mut received);
+        let ended = tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .expect("the stream did not end");
+        write.await.unwrap()?;
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert!(
+            received == message,
+            "{lost:?} lost: {} bytes",
+            received.len()
+        );
+    }
+    Ok(())
+}
+
+/// The remote acks our end, but never ends: it is told that we gave up.
+#[tokio::test]
+async fn a_remote_that_never_ends_is_not_waited_for_forever() -> io::Result<()> {
+    let remote = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let socket = UdxSocket::bind("127.0.0.1:0")?;
+    let stream = socket.connect(remote.local_addr()?, 1, 2)?;
+    drop(stream);
+
+    let mut buf = [0; 1500];
+    let (len, from) = remote.recv_from(&mut buf).await?;
+    assert_eq!(buf[2], HEADER_END_FLAG);
+    let (seq, ..) = parse(&buf[..len]);
+    remote.send_to(&packet(0, seq + 1, &[], &[]), from).await?;
+    let gave_up = async {
+        loop {
+            let (len, _) = remote.recv_from(&mut buf).await?;
+            if buf[2] == HEADER_DESTROY_FLAG {
+                return io::Result::Ok(parse(&buf[..len]).0);
+            }
+        }
+    };
+    let seq_of_destroy = tokio::time::timeout(Duration::from_secs(3), gave_up)
+        .await
+        .expect("it still waits")?;
+    assert_eq!(seq_of_destroy, seq + 1);
     Ok(())
 }
 

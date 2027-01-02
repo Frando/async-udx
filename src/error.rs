@@ -28,6 +28,10 @@ impl UdxError {
         Self::new(io::ErrorKind::ConnectionReset, "")
     }
 
+    pub fn destroyed_by_remote() -> Self {
+        Self::new(io::ErrorKind::ConnectionReset, "destroyed by the remote")
+    }
+
     pub fn closed_by_remote() -> Self {
         Self::new(io::ErrorKind::UnexpectedEof, "")
     }

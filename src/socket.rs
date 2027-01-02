@@ -18,7 +18,10 @@ use std::task::Waker;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use std::time::Instant;
-use tokio::sync::mpsc::{self, UnboundedReceiver as Receiver, UnboundedSender as Sender};
+use tokio::sync::mpsc::{
+    self, UnboundedReceiver as Receiver, UnboundedSender as Sender,
+    WeakUnboundedSender as WeakSender,
+};
 use tokio::time::Sleep;
 use tracing::{debug, trace, warn};
 
@@ -59,19 +62,27 @@ pub struct UdxSocketId(u64);
 
 static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(0);
 
-/// The half-open streams of a group of sockets, found by local id from any socket in the
-/// group. See [`UdxSocket::share_streams_with`].
+/// The streams of a group of sockets, found by local id from any socket in the group. See
+/// [`UdxSocket::share_streams_with`].
 #[derive(Clone, Debug)]
-struct HalfOpenTable(Arc<Mutex<HashMap<u32, HalfOpenStream>>>);
+struct StreamTable(Arc<Mutex<HashMap<u32, SharedStream>>>);
 
-impl HalfOpenTable {
+#[derive(Debug)]
+enum SharedStream {
+    HalfOpen(HalfOpenStream),
+    /// Connected on one of the sockets. Weak, so that the stream ends with its own sockets.
+    Connected(WeakSender<EventIncoming>),
+}
+
+impl StreamTable {
     fn new() -> Self {
         Self(Arc::new(Mutex::new(HashMap::new())))
     }
 }
 
-/// The first packet a half-open stream received: where from, and which socket of the group
-/// it arrived on. See [`HalfOpenStreamHandle::poll_first_packet`].
+/// The first packet a stream received on a path that it does not use yet: where from, and which
+/// socket of the group it arrived on. See [`HalfOpenStreamHandle::poll_first_packet`] and
+/// [`UdxStream::poll_first_packet_on_another_path`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FirstPacket {
     pub from: SocketAddr,
@@ -79,7 +90,7 @@ pub struct FirstPacket {
 }
 
 #[derive(Clone, Debug)]
-pub struct UdxSocket(Arc<Mutex<UdxSocketInner>>);
+pub struct UdxSocket(pub(crate) Arc<Mutex<UdxSocketInner>>);
 
 impl std::ops::Deref for UdxSocket {
     type Target = Mutex<UdxSocketInner>;
@@ -134,23 +145,22 @@ impl UdxSocket {
         self.0.lock("UdxSocket::id").id
     }
 
-    /// Look up half-open streams in `other`'s table from now on, so a packet arriving on
-    /// either socket finds a half-open stream created on either. Half-open streams this
-    /// socket already has move over.
+    /// Look up streams in `other`'s table from now on, so a packet arriving on either socket
+    /// finds a stream created on either with [`Self::create_stream`], also once that has
+    /// connected. Streams this socket already has move over.
     ///
     /// libudx gives every socket of a udx instance one stream table
     /// (`socket->streams_by_id = &(udx->streams_by_id)`), and JS's hyperdht relies on it: a
     /// server waiting on one socket for a client to punch through still hears a client that
-    /// reached it on another. Only half-open streams are shared here, which is what that
-    /// needs; a connected stream takes packets on its own socket alone.
+    /// reached it on another, even if it has connected to that client through a relay by then.
     pub fn share_streams_with(&self, other: &UdxSocket) {
         let shared = other
             .0
             .lock("UdxSocket::share_streams_with other")
-            .half_open
+            .shared_streams
             .clone();
         let old = std::mem::replace(
-            &mut self.0.lock("UdxSocket::share_streams_with").half_open,
+            &mut self.0.lock("UdxSocket::share_streams_with").shared_streams,
             shared.clone(),
         );
         if Arc::ptr_eq(&old.0, &shared.0) {
@@ -167,26 +177,25 @@ impl UdxSocket {
         let mine = self
             .0
             .lock("UdxSocket::shares_streams_with")
-            .half_open
+            .shared_streams
             .clone();
         let theirs = other
             .0
             .lock("UdxSocket::shares_streams_with other")
-            .half_open
+            .shared_streams
             .clone();
         Arc::ptr_eq(&mine.0, &theirs.0)
     }
 
     pub fn create_stream(&self, local_id: u32) -> io::Result<HalfOpenStreamHandle> {
-        let table = self.0.lock("UdxSocket::make_stream").half_open.clone();
+        let table = self.0.lock("UdxSocket::make_stream").shared_streams.clone();
         let replaced = table.0.lock("UdxSocket::make_stream table").insert(
             local_id,
-            HalfOpenStream {
+            SharedStream::HalfOpen(HalfOpenStream {
                 _keeps_open: self.clone(),
                 rx_messages: vec![],
-                first_arrival: None,
                 first_packet_waker: None,
-            },
+            }),
         );
         // Dropped outside the table's lock: it holds a socket, whose drop may lock.
         let replaced_one = replaced.is_some();
@@ -308,12 +317,19 @@ pub struct HalfOpenStreamHandle {
 }
 
 impl HalfOpenStreamHandle {
-    fn table(&self) -> HalfOpenTable {
+    fn table(&self) -> StreamTable {
         self.socket
             .0
             .lock("HalfOpenStreamHandle::table")
-            .half_open
+            .shared_streams
             .clone()
+    }
+
+    fn no_longer_half_open(&self) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("stream {} is no longer half-open", self.local_id),
+        )
     }
 
     /// The first packet for this stream, once one has arrived: who sent it, and which socket
@@ -331,24 +347,14 @@ impl HalfOpenStreamHandle {
     pub fn poll_first_packet(&self, cx: &Context<'_>) -> Poll<io::Result<FirstPacket>> {
         let table = self.table();
         let mut streams = table.0.lock("HalfOpenStreamHandle::poll_first_packet");
-        let Some(ds) = streams.get_mut(&self.local_id) else {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("stream {} is no longer half-open", self.local_id),
-            )));
+        let Some(SharedStream::HalfOpen(ds)) = streams.get_mut(&self.local_id) else {
+            return Poll::Ready(Err(self.no_longer_half_open()));
         };
-        match (ds.rx_messages.first(), ds.first_arrival) {
-            (Some(EventIncoming::Packet(packet)), Some(arrived_on)) => {
-                Poll::Ready(Ok(FirstPacket {
-                    from: packet.from,
-                    arrived_on,
-                }))
-            }
-            _ => {
-                ds.first_packet_waker = Some(cx.waker().clone());
-                Poll::Pending
-            }
-        }
+        let Some(EventIncoming::Packet(packet)) = ds.rx_messages.first() else {
+            ds.first_packet_waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        };
+        Poll::Ready(Ok(packet.path()))
     }
 
     /// Connect on the socket the stream was created on.
@@ -357,7 +363,7 @@ impl HalfOpenStreamHandle {
         self.connect_on(&socket, dest, remote_id)
     }
 
-    /// Connect on `socket`, which must share half-open streams with the one the stream was
+    /// Connect on `socket`, which must share streams with the one the stream was
     /// created on ([`UdxSocket::share_streams_with`]): typically the socket its first packet
     /// arrived on. JS's `rawStream.connect(socket, ..)` from its `firewall` hook.
     pub fn connect_on(
@@ -369,22 +375,23 @@ impl HalfOpenStreamHandle {
         if !self.socket.shares_streams_with(socket) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "a stream can only connect on a socket that shares its half-open streams",
+                "a stream can only connect on a socket that shares its streams",
             ));
         }
         let table = self.table();
-        let Some(mut ds) = table
-            .0
-            .lock("HalfOpenStreamHandle::connect_on")
-            .remove(&self.local_id)
-        else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("stream {} is no longer half-open", self.local_id),
-            ));
-        };
-        let stream = {
+        let (stream, half_open) = {
+            // Always a socket's lock before the table's, as when a packet arrives.
             let mut inner = socket.0.lock("HalfOpenStreamHandle::connect_on socket");
+            let mut streams = table.0.lock("HalfOpenStreamHandle::connect_on");
+            let Some(shared @ SharedStream::HalfOpen(_)) = streams.get_mut(&self.local_id) else {
+                return Err(self.no_longer_half_open());
+            };
+            let (recv_tx, recv_rx) = mpsc::unbounded_channel();
+            // Swapped under one lock, so no packet finds neither.
+            let connected = SharedStream::Connected(recv_tx.downgrade());
+            let SharedStream::HalfOpen(mut ds) = std::mem::replace(shared, connected) else {
+                unreachable!("matched above");
+            };
             debug!(
                 local_id = self.local_id,
                 %dest,
@@ -392,11 +399,10 @@ impl HalfOpenStreamHandle {
                 buffered_packets = ds.rx_messages.len(),
                 "half-open stream connect"
             );
-            let (recv_tx, recv_rx) = mpsc::unbounded_channel();
             let stream = UdxStream::connect(
+                recv_tx.downgrade(),
                 recv_rx,
-                inner.send_tx.clone(),
-                inner.udp_state.clone(),
+                &inner,
                 dest,
                 remote_id,
                 self.local_id,
@@ -409,10 +415,10 @@ impl HalfOpenStreamHandle {
                 self.local_id,
                 MaybeOpenStream::Open(StreamHandle { recv_tx }),
             );
-            stream
+            (stream, ds)
         };
         // Outside every lock: it holds a socket, whose drop may lock.
-        drop(ds);
+        drop(half_open);
         Ok(stream)
     }
 }
@@ -426,11 +432,12 @@ impl Drop for HalfOpenStreamHandle {
     fn drop(&mut self) {
         let table = self.table();
         // `connect` consumes the handle, so this also runs after a successful connect, by
-        // which point the entry is gone.
-        let abandoned = table
-            .0
-            .lock("HalfOpenStreamHandle::drop")
-            .remove(&self.local_id);
+        // which point the entry is that of the connected stream.
+        let abandoned = {
+            let mut streams = table.0.lock("HalfOpenStreamHandle::drop");
+            matches!(streams.get(&self.local_id), Some(SharedStream::HalfOpen(_)))
+                .then(|| streams.remove(&self.local_id))
+        };
         if let Some(abandoned) = abandoned {
             // Outside the lock: it holds a socket, and `UdxSocket::drop` may need to lock.
             drop(abandoned);
@@ -447,8 +454,6 @@ struct HalfOpenStream {
     /// The socket it was created on, held only so the socket stays open while it waits.
     _keeps_open: UdxSocket,
     rx_messages: Vec<EventIncoming>,
-    /// Which socket the first packet arrived on.
-    first_arrival: Option<UdxSocketId>,
     /// Whoever is waiting in [`HalfOpenStreamHandle::poll_first_packet`].
     first_packet_waker: Option<Waker>,
 }
@@ -461,15 +466,15 @@ enum MaybeOpenStream {
 pub struct UdxSocketInner {
     socket: Box<dyn Transport>,
     send_rx: Receiver<EventOutgoing>,
-    send_tx: Sender<EventOutgoing>,
+    pub(crate) send_tx: Sender<EventOutgoing>,
     streams: HashMap<u32, MaybeOpenStream>,
-    id: UdxSocketId,
-    /// Half-open streams, shared with every socket in this one's group.
-    half_open: HalfOpenTable,
+    pub(crate) id: UdxSocketId,
+    /// Streams shared with every socket in this one's group.
+    shared_streams: StreamTable,
     outgoing_transmits: VecDeque<Transmit>,
     outgoing_packet_sets: VecDeque<PacketSet>,
     recv_buf: Option<Box<[u8]>>,
-    udp_state: Arc<UdpState>,
+    pub(crate) udp_state: Arc<UdpState>,
     stats: SocketStats,
     has_refs: bool,
     drive_waker: Option<Waker>,
@@ -534,6 +539,23 @@ impl SocketStats {
     }
 }
 
+/// `data` starts with the encoded `header`.
+fn incoming_packet(
+    header: Header,
+    mut data: BytesMut,
+    from: SocketAddr,
+    arrived_on: UdxSocketId,
+) -> EventIncoming {
+    let _ = data.split_to(UDX_HEADER_SIZE);
+    EventIncoming::Packet(IncomingPacket {
+        header,
+        buf: data.into(),
+        read_offset: 0,
+        from,
+        arrived_on,
+    })
+}
+
 impl UdxSocketInner {
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
         let socket = std::net::UdpSocket::bind(addr)?;
@@ -553,7 +575,7 @@ impl UdxSocketInner {
             send_tx,
             streams: HashMap::new(),
             id: UdxSocketId(NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed)),
-            half_open: HalfOpenTable::new(),
+            shared_streams: StreamTable::new(),
             recv_buf: Some(recv_buf.into()),
             outgoing_transmits: VecDeque::with_capacity(BATCH_SIZE),
             outgoing_packet_sets: VecDeque::with_capacity(BATCH_SIZE),
@@ -585,9 +607,9 @@ impl UdxSocketInner {
         );
         let (recv_tx, recv_rx) = mpsc::unbounded_channel();
         let stream = UdxStream::connect(
+            recv_tx.downgrade(),
             recv_rx,
-            self.send_tx.clone(),
-            self.udp_state.clone(),
+            self,
             dest,
             remote_id,
             local_id,
@@ -595,6 +617,55 @@ impl UdxSocketInner {
         let handle = StreamHandle { recv_tx };
         self.streams.insert(local_id, MaybeOpenStream::Open(handle));
         Ok(stream)
+    }
+
+    /// Hand packets for stream `local_id` to `recv_tx`, unless another stream has that id here.
+    pub(crate) fn receive_for(
+        &mut self,
+        local_id: u32,
+        recv_tx: Sender<EventIncoming>,
+    ) -> io::Result<()> {
+        let taken_by_another = match self.streams.get(&local_id) {
+            Some(MaybeOpenStream::Open(stream)) => !stream.recv_tx.same_channel(&recv_tx),
+            None => match self
+                .shared_streams
+                .0
+                .lock("UdxSocketInner::receive_for shared")
+                .get(&local_id)
+            {
+                Some(SharedStream::Connected(stream)) => stream
+                    .upgrade()
+                    .is_some_and(|stream| !stream.same_channel(&recv_tx)),
+                Some(SharedStream::HalfOpen(_)) => true,
+                None => false,
+            },
+        };
+        if taken_by_another {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("the socket already has a stream {local_id}"),
+            ));
+        }
+        self.streams
+            .insert(local_id, MaybeOpenStream::Open(StreamHandle { recv_tx }));
+        Ok(())
+    }
+
+    /// Forget a stream that has ended.
+    fn remove_stream(&mut self, local_id: u32) {
+        let Some(MaybeOpenStream::Open(ended)) = self.streams.remove(&local_id) else {
+            return;
+        };
+        let mut shared = self.shared_streams.0.lock("UdxSocketInner::remove_stream");
+        // Another stream may have the id by now.
+        let is_it = matches!(
+            shared.get(&local_id),
+            Some(SharedStream::Connected(stream))
+                if stream.upgrade().is_none_or(|stream| stream.same_channel(&ended.recv_tx))
+        );
+        if is_it {
+            shared.remove(&local_id);
+        }
     }
 
     fn poll_transmit(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
@@ -612,7 +683,7 @@ impl UdxSocketInner {
                     Poll::Ready(Some(event)) => match event {
                         EventOutgoing::StreamDropped(local_id) => {
                             debug!(local_id, "stream dropped");
-                            let _ = self.streams.remove(&local_id);
+                            self.remove_stream(local_id);
                         }
                         EventOutgoing::TransmitDgram(dgram) => {
                             self.outgoing_transmits.push_back(dgram.into_transmit());
@@ -708,7 +779,7 @@ impl UdxSocketInner {
         }
     }
 
-    fn process_packet(&mut self, mut data: BytesMut, meta: &RecvMeta) -> Result<(), BytesMut> {
+    fn process_packet(&mut self, data: BytesMut, meta: &RecvMeta) -> Result<(), BytesMut> {
         let local_addr = self.local_addr().unwrap();
         let len = data.len();
         self.stats.rx_bytes += len;
@@ -730,44 +801,33 @@ impl UdxSocketInner {
             header.ack,
             len
         );
-        match self.streams.get_mut(&stream_id) {
-            Some(stream) => {
-                let _ = data.split_to(UDX_HEADER_SIZE);
-                let incoming = IncomingPacket {
-                    header,
-                    buf: data.into(),
-                    read_offset: 0,
-                    from: meta.addr,
-                };
-                let event = EventIncoming::Packet(incoming);
-                match stream {
-                    MaybeOpenStream::Open(handle) => {
-                        if let Err(_p) = handle.recv_tx.send(event) {
-                            // stream was dropped.
-                            // remove stream?
-                            self.streams.remove(&stream_id);
-                        }
-                    }
+        if let Some(MaybeOpenStream::Open(stream)) = self.streams.get(&stream_id) {
+            if stream
+                .recv_tx
+                .send(incoming_packet(header, data, meta.addr, self.id))
+                .is_err()
+            {
+                // stream was dropped.
+                self.remove_stream(stream_id);
+            }
+            return Ok(());
+        }
+        // A stream of any socket in the group.
+        let mut shared = self.shared_streams.0.lock("UdxSocketInner::process_packet");
+        match shared.get_mut(&stream_id) {
+            // Keep the packet for when it connects.
+            Some(SharedStream::HalfOpen(half_open)) => {
+                half_open
+                    .rx_messages
+                    .push(incoming_packet(header, data, meta.addr, self.id));
+                if let Some(waker) = half_open.first_packet_waker.take() {
+                    waker.wake();
                 }
             }
-            // A half-open stream of any socket in the group: keep the packet for when it
-            // connects, and note where the first one arrived.
-            None if let Some(ds) = self
-                .half_open
-                .0
-                .lock("UdxSocketInner::process_packet half-open")
-                .get_mut(&stream_id) =>
-            {
-                let _ = data.split_to(UDX_HEADER_SIZE);
-                ds.rx_messages.push(EventIncoming::Packet(IncomingPacket {
-                    header,
-                    buf: data.into(),
-                    read_offset: 0,
-                    from: meta.addr,
-                }));
-                ds.first_arrival.get_or_insert(self.id);
-                if let Some(waker) = ds.first_packet_waker.take() {
-                    waker.wake();
+            Some(SharedStream::Connected(stream)) => {
+                if let Some(recv_tx) = stream.upgrade() {
+                    // Fails if the stream has just ended.
+                    let _ = recv_tx.send(incoming_packet(header, data, meta.addr, self.id));
                 }
             }
             None => {
