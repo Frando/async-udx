@@ -116,6 +116,8 @@ impl UdxStream {
             socket_id: socket.id,
             first_packet_on_another_path: None,
             another_path_waker: None,
+            heard_on_this_path: false,
+            this_path_waker: None,
             earlier_sockets: Vec::new(),
             remote_id,
             local_id,
@@ -169,8 +171,9 @@ impl UdxStream {
     ///
     /// Nothing is lost or reordered. What was sent the old way and not acked is sent again the new
     /// way if it does not arrive, so the old path may end at any time. The remote still has to move
-    /// too, as it goes on sending to where it did. Until it has, its packets are received on the
-    /// sockets the stream used before, which stay open for as long as the stream.
+    /// too, as it goes on sending to where it did, and hears of the move at once. Until it has moved,
+    /// which [`Self::poll_first_packet_on_this_path`] tells, its packets are received on the sockets the
+    /// stream used before, which stay open for as long as the stream.
     ///
     /// If the remote moves first, follow it soon. What it sends to a socket this stream has not used
     /// is lost until then, and the connection ends if that goes on for too long.
@@ -197,6 +200,8 @@ impl UdxStream {
         socket.receive_for(stream.local_id, recv_tx)?;
         debug!(lid = stream.local_id, rid = stream.remote_id, from = %stream.remote_addr, to = %dest, to_rid = remote_id, "change remote");
         stream.move_to(&socket, dest, remote_id);
+        // Otherwise the remote only hears of it once there is something to send.
+        stream.send_state_packet();
         Ok(())
     }
 
@@ -223,9 +228,25 @@ impl UdxStream {
         Poll::Pending
     }
 
+    /// Ready once a packet has come the way this stream sends. After [`Self::change_remote`], that
+    /// means that the remote has moved too, and that the old path is no longer needed.
+    ///
+    /// An error if the stream has ended.
+    pub fn poll_first_packet_on_this_path(&self, cx: &Context<'_>) -> Poll<io::Result<()>> {
+        let mut stream = self.lock("UdxStream::poll_first_packet_on_this_path");
+        if let Some(error) = &stream.error {
+            return Poll::Ready(Err(error.clone().into()));
+        }
+        if stream.heard_on_this_path {
+            return Poll::Ready(Ok(()));
+        }
+        stream.this_path_waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
     /// Close the stream, for every handle to it. The remote gets what was sent before, then the end. The
-    /// future resolves once the remote has acked it all and has ended too, or is given up on. One that does not end is told that the
-    /// stream was destroyed.
+    /// future resolves once the remote has acked it all and has ended too, or is given up on. One that
+    /// does not end is told that the stream was destroyed.
     pub fn close(&self) -> impl Future<Output = ()> {
         let mut stream = self.lock("UdxStream::close");
         stream.terminate(UdxError::close_graceful());
@@ -298,6 +319,10 @@ pub(crate) struct UdxStreamInner {
     first_packet_on_another_path: Option<FirstPacket>,
     /// Whoever is waiting in [`UdxStream::poll_first_packet_on_another_path`].
     another_path_waker: Option<Waker>,
+    /// Whether a packet has come from where we send to, on the socket we send from.
+    heard_on_this_path: bool,
+    /// Whoever is waiting in [`UdxStream::poll_first_packet_on_this_path`].
+    this_path_waker: Option<Waker>,
     /// To the sockets it sent from before [`UdxStream::change_remote`], which still receive for it.
     earlier_sockets: Vec<Sender<EventOutgoing>>,
     /// For another socket to receive with. Weak, so that `recv_rx` ends with the sockets.
@@ -428,6 +453,7 @@ impl UdxStreamInner {
         }
         self.socket_id = socket.id;
         self.first_packet_on_another_path = None;
+        self.heard_on_this_path = false;
         self.udp_state = socket.udp_state.clone();
         self.remote_addr = dest;
         self.remote_id = remote_id;
@@ -496,6 +522,7 @@ impl UdxStreamInner {
             self.read_waker.take(),
             self.write_waker.take(),
             self.another_path_waker.take(),
+            self.this_path_waker.take(),
         ];
         for waker in wakers.into_iter().flatten() {
             waker.wake();
@@ -1058,9 +1085,12 @@ impl UdxStreamInner {
         self.stats.rx_packets += 1;
 
         let path = packet.path();
-        if (path.from, path.arrived_on) != (self.remote_addr, self.socket_id)
-            && self.first_packet_on_another_path.is_none()
-        {
+        if (path.from, path.arrived_on) == (self.remote_addr, self.socket_id) {
+            self.heard_on_this_path = true;
+            if let Some(waker) = self.this_path_waker.take() {
+                waker.wake();
+            }
+        } else if self.first_packet_on_another_path.is_none() {
             debug!(lid = self.local_id, from = %path.from, "a packet on another path");
             self.first_packet_on_another_path = Some(path);
             if let Some(waker) = self.another_path_waker.take() {

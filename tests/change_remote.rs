@@ -321,3 +321,43 @@ async fn js_moves_and_we_follow() -> io::Result<()> {
     js.stats_when_done();
     Ok(())
 }
+
+/// The remote hears of a move though there is nothing to send, and its following is noticed, again with
+/// nothing sent. Until then its packets still come through the relay, which do not count.
+#[tokio::test]
+async fn idle_streams_move_and_know_when_both_have() -> io::Result<()> {
+    let (a_relayed, a_direct) = (UdxSocket::bind(LOOPBACK)?, UdxSocket::bind(LOOPBACK)?);
+    let (b_relayed, b_direct) = (UdxSocket::bind(LOOPBACK)?, UdxSocket::bind(LOOPBACK)?);
+    b_direct.share_streams_with(&b_relayed);
+    let relay = Relay::start(a_relayed.local_addr()?, b_relayed.local_addr()?)?;
+    let mut a = a_relayed.connect(relay.address, A, RELAY_FOR_A)?;
+    let mut b = b_direct
+        .create_stream(B)?
+        .connect_on(&b_relayed, relay.address, RELAY_FOR_B)?;
+    b.write_all(b"relayed").await?;
+    assert_eq!(read(&mut a, 7).await?, b"relayed");
+
+    a.change_remote(&a_direct, b_direct.local_addr()?, B)?;
+    let b_hears = std::future::poll_fn(|cx| b.poll_first_packet_on_another_path(cx));
+    let first = tokio::time::timeout(Duration::from_secs(1), b_hears)
+        .await
+        .expect("the remote did not hear of the move")?;
+    assert_eq!(first.from, a_direct.local_addr()?);
+
+    b.write_all(b"relayed").await?;
+    assert_eq!(read(&mut a, 7).await?, b"relayed");
+    let b_followed = {
+        let a = a.clone();
+        tokio::spawn(std::future::poll_fn(move |cx| {
+            a.poll_first_packet_on_this_path(cx)
+        }))
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!b_followed.is_finished());
+
+    b.change_remote(&b_direct, first.from, A)?;
+    tokio::time::timeout(Duration::from_secs(1), b_followed)
+        .await
+        .expect("nobody was told")
+        .unwrap()
+}

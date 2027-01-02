@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   can then go on directly.
 - `UdxStream::poll_first_packet_on_another_path`: says when the remote has moved first, and where to, so
   that `change_remote` can follow it.
+- `UdxStream::poll_first_packet_on_this_path`: says when the remote has moved after `change_remote`, so that
+  the old path is no longer needed.
 - `UdxStream::keep_until_closed`: keeps a value until the stream has finished closing.
 
 ### Changed
