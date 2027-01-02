@@ -114,10 +114,8 @@ impl UdxStream {
             recv_tx,
             recv_rx,
             socket_id: socket.id,
-            first_packet_on_another_path: None,
-            another_path_waker: None,
-            heard_on_this_path: false,
-            this_path_waker: None,
+            first_packet_on_another_path: FirstArrival::Awaited(None),
+            first_packet_on_this_path: FirstArrival::Awaited(None),
             earlier_sockets: Vec::new(),
             remote_id,
             local_id,
@@ -148,12 +146,10 @@ impl UdxStream {
             read_waker: None,
             write_waker: None,
             drive_waker: None,
-            error: None,
+            lifecycle: Lifecycle::Open,
             on_close: None,
             stats: Default::default(),
             remote_end: None,
-            aborted: false,
-            linger_timeout: None,
             kept_until_closed: None,
             udp_state: socket.udp_state.clone(),
             on_firewall: None,
@@ -188,7 +184,7 @@ impl UdxStream {
         // Always the socket's lock first: nothing locks a socket while holding a stream's.
         let mut socket = socket.0.lock("UdxStream::change_remote socket");
         let mut stream = self.lock("UdxStream::change_remote");
-        if let Some(error) = &stream.error {
+        if let Some(error) = stream.error() {
             return Err(error.clone().into());
         }
         let recv_tx = stream.recv_tx.upgrade().ok_or_else(|| {
@@ -218,14 +214,10 @@ impl UdxStream {
         cx: &Context<'_>,
     ) -> Poll<io::Result<FirstPacket>> {
         let mut stream = self.lock("UdxStream::poll_first_packet_on_another_path");
-        if let Some(error) = &stream.error {
+        if let Some(error) = stream.error() {
             return Poll::Ready(Err(error.clone().into()));
         }
-        if let Some(packet) = stream.first_packet_on_another_path {
-            return Poll::Ready(Ok(packet));
-        }
-        stream.another_path_waker = Some(cx.waker().clone());
-        Poll::Pending
+        stream.first_packet_on_another_path.poll(cx).map(Ok)
     }
 
     /// Ready once a packet has come the way this stream sends. After [`Self::change_remote`], that
@@ -234,14 +226,10 @@ impl UdxStream {
     /// An error if the stream has ended.
     pub fn poll_first_packet_on_this_path(&self, cx: &Context<'_>) -> Poll<io::Result<()>> {
         let mut stream = self.lock("UdxStream::poll_first_packet_on_this_path");
-        if let Some(error) = &stream.error {
+        if let Some(error) = stream.error() {
             return Poll::Ready(Err(error.clone().into()));
         }
-        if stream.heard_on_this_path {
-            return Poll::Ready(Ok(()));
-        }
-        stream.this_path_waker = Some(cx.waker().clone());
-        Poll::Pending
+        stream.first_packet_on_this_path.poll(cx).map(Ok)
     }
 
     /// Close the stream, for every handle to it. The remote gets what was sent before, then the end. The
@@ -265,7 +253,7 @@ impl UdxStream {
 
     /// Whether the stream was closed, from either end, or failed.
     pub fn closed(&self) -> bool {
-        self.lock("UdxStream::closed").error.is_some()
+        self.lock("UdxStream::closed").error().is_some()
     }
 
     pub fn remote_addr(&self) -> SocketAddr {
@@ -311,18 +299,76 @@ impl AsyncWrite for UdxStream {
     }
 }
 
+/// The first packet to take some path, or whoever is waiting for it.
+enum FirstArrival<T> {
+    Awaited(Option<Waker>),
+    Arrived(T),
+}
+
+impl<T: Copy> FirstArrival<T> {
+    fn poll(&mut self, cx: &Context<'_>) -> Poll<T> {
+        match self {
+            Self::Awaited(waker) => {
+                *waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            Self::Arrived(packet) => Poll::Ready(*packet),
+        }
+    }
+
+    /// Only the first call counts.
+    fn arrived(&mut self, packet: T) {
+        if let Self::Awaited(waker) = self {
+            let waker = waker.take();
+            *self = Self::Arrived(packet);
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+
+    /// Wait for another. Whoever is waiting already goes on waiting.
+    fn start_over(&mut self) {
+        if let Self::Arrived(_) = self {
+            *self = Self::Awaited(None);
+        }
+    }
+
+    fn take_waker(&mut self) -> Option<Waker> {
+        match self {
+            Self::Awaited(waker) => waker.take(),
+            Self::Arrived(_) => None,
+        }
+    }
+}
+
+/// How far a stream is from its end. It only moves down this list.
+enum Lifecycle {
+    Open,
+    /// Ended, by us or the remote. What we sent before still has to arrive, our END included, and the
+    /// remote has to end too.
+    Closing {
+        /// Why it ended, for readers and writers.
+        error: UdxError,
+        /// Runs from when the remote has everything we sent, and only its own END is left.
+        linger_timeout: Option<Pin<Box<Sleep>>>,
+    },
+    /// Given up, by us or the remote: nothing more is sent, or expected of it.
+    Aborted {
+        /// Why it ended. If it was closing before, why it closed.
+        error: UdxError,
+    },
+}
+
 pub(crate) struct UdxStreamInner {
     /// To the socket it sends from.
     send_tx: Sender<EventOutgoing>,
     socket_id: UdxSocketId,
-    /// Since it last moved, if it did.
-    first_packet_on_another_path: Option<FirstPacket>,
-    /// Whoever is waiting in [`UdxStream::poll_first_packet_on_another_path`].
-    another_path_waker: Option<Waker>,
-    /// Whether a packet has come from where we send to, on the socket we send from.
-    heard_on_this_path: bool,
-    /// Whoever is waiting in [`UdxStream::poll_first_packet_on_this_path`].
-    this_path_waker: Option<Waker>,
+    /// Since it last moved, if it did. See [`UdxStream::poll_first_packet_on_another_path`].
+    first_packet_on_another_path: FirstArrival<FirstPacket>,
+    /// From where we send to, on the socket we send from, since it last moved. See
+    /// [`UdxStream::poll_first_packet_on_this_path`].
+    first_packet_on_this_path: FirstArrival<()>,
     /// To the sockets it sent from before [`UdxStream::change_remote`], which still receive for it.
     earlier_sockets: Vec<Sender<EventOutgoing>>,
     /// For another socket to receive with. Weak, so that `recv_rx` ends with the sockets.
@@ -375,7 +421,7 @@ pub(crate) struct UdxStreamInner {
     write_waker: Option<Waker>,
     drive_waker: Option<Waker>,
 
-    error: Option<UdxError>,
+    lifecycle: Lifecycle,
 
     on_close: Option<oneshot::Sender<()>>,
     on_firewall: Option<Box<dyn (Fn(SocketAddr) -> bool) + Send>>,
@@ -383,10 +429,6 @@ pub(crate) struct UdxStreamInner {
     stats: StreamStats,
     /// The sequence number of the remote's END, once it arrived.
     remote_end: Option<u32>,
-    /// Given up, by us or the remote: nothing more is sent, or expected of it.
-    aborted: bool,
-    /// Runs from when the remote has everything we sent, END included, and only its own END is left.
-    linger_timeout: Option<Pin<Box<Sleep>>>,
     /// See [`UdxStream::keep_until_closed`].
     kept_until_closed: Option<Box<dyn Any + Send>>,
 
@@ -452,8 +494,8 @@ impl UdxStreamInner {
             self.earlier_sockets.push(previous);
         }
         self.socket_id = socket.id;
-        self.first_packet_on_another_path = None;
-        self.heard_on_this_path = false;
+        self.first_packet_on_another_path.start_over();
+        self.first_packet_on_this_path.start_over();
         self.udp_state = socket.udp_state.clone();
         self.remote_addr = dest;
         self.remote_id = remote_id;
@@ -480,14 +522,25 @@ impl UdxStreamInner {
 
     // fn close(&mut self, reason: CloseReason) {}
 
+    /// Why the stream ended, if it has.
+    fn error(&self) -> Option<&UdxError> {
+        match &self.lifecycle {
+            Lifecycle::Open => None,
+            Lifecycle::Closing { error, .. } | Lifecycle::Aborted { error } => Some(error),
+        }
+    }
+
     /// End the stream with `error`, telling the remote with an END after everything sent so far. Only
     /// the first call counts: the first error is why the stream ended, and readers and writers should
     /// see that, not a later one such as the driver's own handle being dropped.
     fn terminate(&mut self, error: impl Into<UdxError>) {
-        if self.error.is_some() {
+        let Lifecycle::Open = self.lifecycle else {
             return;
-        }
-        self.error = Some(error.into());
+        };
+        self.lifecycle = Lifecycle::Closing {
+            error: error.into(),
+            linger_timeout: None,
+        };
         self.send_sequenced_packet(UDX_HEADER_END, &[]);
         self.wake_all();
     }
@@ -495,7 +548,7 @@ impl UdxStreamInner {
     /// End the stream on a failure it cannot recover from, such as its retransmits running out, and
     /// tell the remote, once, to do so too.
     fn fail(&mut self, error: impl Into<UdxError>) {
-        if self.aborted {
+        if let Lifecycle::Aborted { .. } = self.lifecycle {
             // Telling it failed as well.
             self.send_queue.clear();
             return;
@@ -507,13 +560,11 @@ impl UdxStreamInner {
 
     /// End the stream at once. What is unacked will never be delivered, so it is dropped.
     fn abort(&mut self, error: impl Into<UdxError>) {
-        self.aborted = true;
+        let first_error = self.error().cloned().unwrap_or_else(|| error.into());
+        self.lifecycle = Lifecycle::Aborted { error: first_error };
         self.outgoing.clear();
         self.send_queue.clear();
         self.inflight = 0;
-        if self.error.is_none() {
-            self.error = Some(error.into());
-        }
         self.wake_all();
     }
 
@@ -521,8 +572,8 @@ impl UdxStreamInner {
         let wakers = [
             self.read_waker.take(),
             self.write_waker.take(),
-            self.another_path_waker.take(),
-            self.this_path_waker.take(),
+            self.first_packet_on_another_path.take_waker(),
+            self.first_packet_on_this_path.take_waker(),
         ];
         for waker in wakers.into_iter().flatten() {
             waker.wake();
@@ -539,25 +590,26 @@ impl UdxStreamInner {
     /// included, and we have acked its END. Gone before that, the remote would be left waiting for an
     /// ack until it times out.
     fn is_done(&self) -> bool {
-        self.error.is_some()
-            && self.send_queue.is_empty()
-            && (self.aborted || (self.outgoing.is_empty() && self.remote_ended()))
+        let owes_nothing = match self.lifecycle {
+            Lifecycle::Open => false,
+            Lifecycle::Closing { .. } => self.outgoing.is_empty() && self.remote_ended(),
+            Lifecycle::Aborted { .. } => true,
+        };
+        owes_nothing && self.send_queue.is_empty()
     }
 
     /// Destroy the stream if the remote has our END but does not end too within a retransmit timeout,
     /// enough for it to answer. A JS application has to end its side itself, and may not, while we have
     /// no use for what it still sends.
     fn poll_linger(&mut self, cx: &mut Context<'_>) {
-        let only_its_end_is_left = self.error.is_some()
-            && !self.aborted
-            && self.outgoing.is_empty()
-            && !self.remote_ended();
+        let only_its_end_is_left = self.outgoing.is_empty() && !self.remote_ended();
+        let Lifecycle::Closing { linger_timeout, .. } = &mut self.lifecycle else {
+            return;
+        };
         if !only_its_end_is_left {
             return;
         }
-        let timeout = self
-            .linger_timeout
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.rto)));
+        let timeout = linger_timeout.get_or_insert_with(|| Box::pin(tokio::time::sleep(self.rto)));
         if timeout.as_mut().poll(cx).is_ready() {
             debug!(
                 lid = self.local_id,
@@ -1086,16 +1138,10 @@ impl UdxStreamInner {
 
         let path = packet.path();
         if (path.from, path.arrived_on) == (self.remote_addr, self.socket_id) {
-            self.heard_on_this_path = true;
-            if let Some(waker) = self.this_path_waker.take() {
-                waker.wake();
-            }
-        } else if self.first_packet_on_another_path.is_none() {
+            self.first_packet_on_this_path.arrived(());
+        } else if let FirstArrival::Awaited(_) = self.first_packet_on_another_path {
             debug!(lid = self.local_id, from = %path.from, "a packet on another path");
-            self.first_packet_on_another_path = Some(path);
-            if let Some(waker) = self.another_path_waker.take() {
-                waker.wake();
-            }
+            self.first_packet_on_another_path.arrived(path);
         }
 
         // TODO: Support relay
@@ -1135,7 +1181,7 @@ impl UdxStreamInner {
                 if packet.has_type(UDX_HEADER_END) {
                     self.remote_end = Some(seq);
                 }
-                if self.error.is_some() {
+                if self.error().is_some() {
                     // We closed, so it is acked and not kept.
                     packet.buf.clear();
                 }
@@ -1266,7 +1312,7 @@ impl AsyncWrite for UdxStreamInner {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Some(error) = &self.error {
+        if let Some(error) = self.error() {
             return Poll::Ready(Err(error.clone().into()));
         }
         if buf.is_empty() {
@@ -1311,7 +1357,7 @@ impl AsyncRead for UdxStreamInner {
         // );
         let did_read = self.read_next(buf)?;
         if !did_read {
-            if let Some(error) = &self.error {
+            if let Some(error) = self.error() {
                 return Poll::Ready(Err(error.clone().into()));
             }
             self.read_waker = Some(cx.waker().clone());
