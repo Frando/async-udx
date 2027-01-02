@@ -1,4 +1,5 @@
 use futures::{Future, FutureExt};
+use std::any::Any;
 use std::collections::HashMap;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::{self, Debug};
@@ -20,8 +21,9 @@ use tracing::{debug, trace, warn};
 
 use crate::EventOutgoing;
 use crate::constants::{
-    SELECTIVE_ACK_SIZE, UDX_CLOCK_GRANULARITY_MS, UDX_HEADER_DATA, UDX_HEADER_END, UDX_HEADER_SACK,
-    UDX_MAX_DATA_SIZE, UDX_MAX_SACKS, UDX_MAX_TRANSMITS, UDX_MTU,
+    SELECTIVE_ACK_SIZE, UDX_CLOCK_GRANULARITY_MS, UDX_HEADER_DATA, UDX_HEADER_DATA_OR_END,
+    UDX_HEADER_DESTROY, UDX_HEADER_END, UDX_HEADER_SACK, UDX_MAX_DATA_SIZE, UDX_MAX_SACKS,
+    UDX_MAX_TRANSMITS, UDX_MTU,
 };
 use crate::error::UdxError;
 use crate::mutex::{Mutex, MutexGuard};
@@ -50,41 +52,6 @@ pub struct StreamStats {
     pub inflight_bytes: usize,
 }
 
-#[derive(Debug)]
-enum StreamState {
-    Open,
-    LocalClosed,
-    RemoteClosed,
-    BothClosed,
-}
-
-impl StreamState {
-    fn close_local(&mut self) {
-        *self = match self {
-            StreamState::RemoteClosed | StreamState::BothClosed => StreamState::BothClosed,
-            _ => StreamState::LocalClosed,
-        }
-    }
-    fn close_remote(&mut self) {
-        *self = match self {
-            StreamState::LocalClosed | StreamState::BothClosed => StreamState::BothClosed,
-            _ => StreamState::RemoteClosed,
-        }
-    }
-
-    fn local_closed(&self) -> bool {
-        matches!(self, StreamState::LocalClosed | StreamState::BothClosed)
-    }
-
-    fn remote_closed(&self) -> bool {
-        matches!(self, StreamState::RemoteClosed | StreamState::BothClosed)
-    }
-
-    fn closed(&self) -> bool {
-        self.local_closed() || self.remote_closed()
-    }
-}
-
 pub struct StreamDriver(UdxStream);
 
 impl Future for StreamDriver {
@@ -105,13 +72,17 @@ impl Future for StreamDriver {
 
         // Checked after driving, so a stream that has just sent its last packet, or had its
         // last one acked, ends now instead of at its next timer.
-        if stream.closed_and_drained() {
+        if stream.is_done() {
             if let Some(tx) = stream.on_close.take() {
                 tx.send(()).ok();
             }
             for socket in stream.earlier_sockets.iter().chain([&stream.send_tx]) {
                 let _ = socket.send(EventOutgoing::StreamDropped(stream.local_id));
             }
+            let kept = stream.kept_until_closed.take();
+            // Outside the lock, as it can do anything when dropped.
+            drop(stream);
+            drop(kept);
             return Poll::Ready(());
         }
 
@@ -178,7 +149,10 @@ impl UdxStream {
             error: None,
             on_close: None,
             stats: Default::default(),
-            state: StreamState::Open,
+            remote_end: None,
+            aborted: false,
+            linger_timeout: None,
+            kept_until_closed: None,
             udp_state: socket.udp_state.clone(),
             on_firewall: None,
             // out_of_order: 0,
@@ -249,6 +223,9 @@ impl UdxStream {
         Poll::Pending
     }
 
+    /// Close the stream, for every handle to it. The remote gets what was sent before, then the end. The
+    /// future resolves once the remote has acked it all and has ended too, or is given up on. One that does not end is told that the
+    /// stream was destroyed.
     pub fn close(&self) -> impl Future<Output = ()> {
         let mut stream = self.lock("UdxStream::close");
         stream.terminate(UdxError::close_graceful());
@@ -259,9 +236,15 @@ impl UdxStream {
         rx.map(|_r| ())
     }
 
+    /// Keep `kept` until the stream has finished closing, which goes on after every handle to it is
+    /// dropped. For what the stream's packets need to get through, such as a connection to a relay.
+    pub fn keep_until_closed(&self, kept: impl Any + Send) {
+        self.lock("UdxStream::keep_until_closed").kept_until_closed = Some(Box::new(kept));
+    }
+
+    /// Whether the stream was closed, from either end, or failed.
     pub fn closed(&self) -> bool {
-        let stream = self.lock("UdxStream::close");
-        stream.state.closed()
+        self.lock("UdxStream::closed").error.is_some()
     }
 
     pub fn remote_addr(&self) -> SocketAddr {
@@ -373,7 +356,14 @@ pub(crate) struct UdxStreamInner {
     on_firewall: Option<Box<dyn (Fn(SocketAddr) -> bool) + Send>>,
 
     stats: StreamStats,
-    state: StreamState,
+    /// The sequence number of the remote's END, once it arrived.
+    remote_end: Option<u32>,
+    /// Given up, by us or the remote: nothing more is sent, or expected of it.
+    aborted: bool,
+    /// Runs from when the remote has everything we sent, END included, and only its own END is left.
+    linger_timeout: Option<Pin<Box<Sleep>>>,
+    /// See [`UdxStream::keep_until_closed`].
+    kept_until_closed: Option<Box<dyn Any + Send>>,
 
     udp_state: Arc<UdpState>,
 }
@@ -411,10 +401,7 @@ impl Drop for UdxStream {
 }
 
 impl UdxStreamInner {
-    fn create_header(&self, mut typ: u32) -> Header {
-        if self.state.local_closed() {
-            typ &= UDX_HEADER_END;
-        }
+    fn create_header(&self, typ: u32) -> Header {
         Header {
             stream_id: self.remote_id,
             typ,
@@ -467,47 +454,97 @@ impl UdxStreamInner {
 
     // fn close(&mut self, reason: CloseReason) {}
 
-    /// End the stream with `error`, sending the remote one end packet. Only the first call
-    /// counts: the first error is why the stream ended, and readers and writers should see
-    /// that, not a later one such as the driver's own handle being dropped.
+    /// End the stream with `error`, telling the remote with an END after everything sent so far. Only
+    /// the first call counts: the first error is why the stream ended, and readers and writers should
+    /// see that, not a later one such as the driver's own handle being dropped.
     fn terminate(&mut self, error: impl Into<UdxError>) {
         if self.error.is_some() {
             return;
         }
         self.error = Some(error.into());
-        self.state.close_local();
-        self.send_state_packet();
+        self.send_sequenced_packet(UDX_HEADER_END, &[]);
+        self.wake_all();
+    }
 
-        if let Some(waker) = self.read_waker.take() {
-            waker.wake();
+    /// End the stream on a failure it cannot recover from, such as its retransmits running out, and
+    /// tell the remote, once, to do so too.
+    fn fail(&mut self, error: impl Into<UdxError>) {
+        if self.aborted {
+            // Telling it failed as well.
+            self.send_queue.clear();
+            return;
         }
-        if let Some(waker) = self.write_waker.take() {
-            waker.wake();
+        self.abort(error);
+        let packet = self.create_packet(UDX_HEADER_DESTROY, &[]);
+        self.send_queue.push_back(PacketRef::Owned(packet));
+    }
+
+    /// End the stream at once. What is unacked will never be delivered, so it is dropped.
+    fn abort(&mut self, error: impl Into<UdxError>) {
+        self.aborted = true;
+        self.outgoing.clear();
+        self.send_queue.clear();
+        self.inflight = 0;
+        if self.error.is_none() {
+            self.error = Some(error.into());
         }
-        if let Some(waker) = self.another_path_waker.take() {
+        self.wake_all();
+    }
+
+    fn wake_all(&mut self) {
+        let wakers = [
+            self.read_waker.take(),
+            self.write_waker.take(),
+            self.another_path_waker.take(),
+        ];
+        for waker in wakers.into_iter().flatten() {
             waker.wake();
         }
         self.wake_driver();
     }
 
-    /// End the stream on a failure it cannot recover from, such as its retransmits running out.
-    /// Its unacked data will never be delivered, so it is dropped: kept, the stream would never
-    /// count as drained, and would keep retransmitting it (and failing again) on every poll.
-    fn fail(&mut self, error: impl Into<UdxError>) {
-        self.outgoing.clear();
-        self.send_queue.clear();
-        self.inflight = 0;
-        self.terminate(error);
+    /// Whether the remote's END has arrived, and everything before it.
+    fn remote_ended(&self) -> bool {
+        self.remote_end.is_some_and(|end| self.ack > end)
     }
 
-    fn closed_and_drained(&self) -> bool {
-        self.error.is_some() && self.send_queue.is_empty() && self.outgoing.is_empty()
+    /// Whether the stream has ended and owes the remote nothing more: it has what we sent, END
+    /// included, and we have acked its END. Gone before that, the remote would be left waiting for an
+    /// ack until it times out.
+    fn is_done(&self) -> bool {
+        self.error.is_some()
+            && self.send_queue.is_empty()
+            && (self.aborted || (self.outgoing.is_empty() && self.remote_ended()))
+    }
+
+    /// Destroy the stream if the remote has our END but does not end too within a retransmit timeout,
+    /// enough for it to answer. A JS application has to end its side itself, and may not, while we have
+    /// no use for what it still sends.
+    fn poll_linger(&mut self, cx: &mut Context<'_>) {
+        let only_its_end_is_left = self.error.is_some()
+            && !self.aborted
+            && self.outgoing.is_empty()
+            && !self.remote_ended();
+        if !only_its_end_is_left {
+            return;
+        }
+        let timeout = self
+            .linger_timeout
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.rto)));
+        if timeout.as_mut().poll(cx).is_ready() {
+            debug!(
+                lid = self.local_id,
+                "the remote did not end, destroying the stream"
+            );
+            self.fail(UdxError::close_graceful());
+        }
     }
 
     fn poll_drive(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
         self.poll_incoming(cx)?;
         self.poll_loss_probe(cx)?;
         self.poll_check_timeouts(cx)?;
+        self.poll_linger(cx);
         self.flush_waiting_packets();
         self.transmit_queued()?;
         Ok(false)
@@ -731,7 +768,7 @@ impl UdxStreamInner {
                         // acks that repeat while data is outstanding mean it got later packets
                         // but not that one. Only pure acks count: a data packet from the other
                         // direction just carries the current ack.
-                        if !packet.has_type(UDX_HEADER_DATA)
+                        if !packet.has_type(UDX_HEADER_DATA_OR_END)
                             && ack == highest_ack_so_far
                             && highest_ack_so_far < self.seq
                         {
@@ -1054,17 +1091,24 @@ impl UdxStreamInner {
 
         let header = packet.header.clone();
 
-        if packet.has_type(UDX_HEADER_END) {
-            self.state.close_remote();
-            self.terminate(UdxError::closed_by_remote());
+        if packet.has_type(UDX_HEADER_DESTROY) && packet.seq() >= self.ack {
+            self.abort(UdxError::destroyed_by_remote());
+            return;
         }
 
-        // process incoming data
-        if packet.has_type(UDX_HEADER_DATA) {
+        // process incoming data, and the END, which is numbered as data is
+        if packet.has_type(UDX_HEADER_DATA_OR_END) {
             self.stats.rx_bytes += packet.data_len();
             let seq = packet.seq();
             // ignore packets older than what we acked already
             if seq >= self.ack {
+                if packet.has_type(UDX_HEADER_END) {
+                    self.remote_end = Some(seq);
+                }
+                if self.error.is_some() {
+                    // We closed, so it is acked and not kept.
+                    packet.buf.clear();
+                }
                 self.incoming.insert(seq, packet);
             }
 
@@ -1083,6 +1127,9 @@ impl UdxStreamInner {
                 waker.wake();
             }
             self.send_state_packet();
+            if self.remote_ended() {
+                self.terminate(UdxError::closed_by_remote());
+            }
         }
 
         // TODO: message packets
@@ -1119,7 +1166,8 @@ impl UdxStreamInner {
             }
 
             buf.put_slice(&packet.buf[start..]);
-            did_read = true;
+            // An END carries no data, and reading nothing would mean the end.
+            did_read |= len > 0;
             self.read_cursor += 1;
         }
         Ok(did_read)
@@ -1130,13 +1178,11 @@ impl UdxStreamInner {
     }
 
     fn send_state_packet(&mut self) {
-        let (typ, selective_acks) = if self.error.is_some() {
-            (UDX_HEADER_END, vec![])
+        let selective_acks = self.encode_selective_acks();
+        let typ = if selective_acks.is_empty() {
+            0
         } else {
-            match self.encode_selective_acks() {
-                selective_acks if selective_acks.is_empty() => (0, selective_acks),
-                selective_acks => (UDX_HEADER_SACK, selective_acks),
-            }
+            UDX_HEADER_SACK
         };
         let packet = self.create_packet(typ, &selective_acks);
         self.send_queue.push_back(PacketRef::Owned(packet));
@@ -1149,7 +1195,13 @@ impl UdxStreamInner {
         if self.inflight + len > self.cwnd {
             return 0;
         }
-        let packet = self.create_packet(UDX_HEADER_DATA, &buf[..len]);
+        self.send_sequenced_packet(UDX_HEADER_DATA, &buf[..len]);
+        len
+    }
+
+    /// Send a packet that the remote acks, and that is sent again until it does.
+    fn send_sequenced_packet(&mut self, typ: u32, buf: &[u8]) {
+        let packet = self.create_packet(typ, buf);
         // The socket driver stamps the real send time once the datagram is out, but on a fast
         // link the ack can be handled before that, and a packet without a send time gives no
         // round-trip sample. Stamp it now so it always does, at worst a little long.
@@ -1175,7 +1227,6 @@ impl UdxStreamInner {
         //     packet.waiting.store(true, Ordering::SeqCst);
         // }
         self.wake_driver();
-        len
     }
 }
 

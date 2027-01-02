@@ -243,7 +243,7 @@ async fn moves_that_cannot_work_are_refused() -> io::Result<()> {
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
 
-    stream.close().await;
+    drop(stream.close());
     assert!(stream.change_remote(&socket, b_address, B).is_err());
     Ok(())
 }

@@ -16,15 +16,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   can then go on directly.
 - `UdxStream::poll_first_packet_on_another_path`: says when the remote has moved first, and where to, so
   that `change_remote` can follow it.
+- `UdxStream::keep_until_closed`: keeps a value until the stream has finished closing.
 
 ### Changed
 
 - Sockets that share streams (`UdxSocket::share_streams_with`) now do so for connected streams too, as
   in libudx. It was only for half-open ones.
+- A closed or dropped stream, and its socket, stay until the remote has ended too, or is given up on if it
+  does not answer. A remote that has received everything but does not end is told that the stream was destroyed, after
+  one retransmit timeout (1 s or more). `UdxStream::close` resolves only then.
 
 ### Fixed
 
 - A stream whose socket failed could panic when it sent. It now ends with a `BrokenPipe` error.
+- Streams close as libudx's do. The end of a stream is now acked, sent again when lost, and takes effect only
+  after the data before it. Before, a JS peer waited 18 s to close, and then failed with a timeout, and data
+  that the end overtook was lost.
+- A stream ends when the remote destroys its own. That was ignored.
 
 ### Removed
 
