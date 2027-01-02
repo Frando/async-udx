@@ -7,6 +7,7 @@ use std::{io, net::SocketAddr, sync::atomic::AtomicUsize};
 use udx_udp::Transmit;
 
 use crate::constants::{UDX_DEFAULT_TTL, UDX_HEADER_SIZE, UDX_MAGIC_BYTE, UDX_VERSION};
+use crate::socket::{FirstPacket, UdxSocketId};
 
 #[derive(Debug)]
 pub struct Dgram {
@@ -310,6 +311,7 @@ pub(crate) struct IncomingPacket {
     pub buf: Bytes,
     pub read_offset: usize,
     pub from: SocketAddr,
+    pub arrived_on: UdxSocketId,
 }
 
 impl fmt::Debug for IncomingPacket {
@@ -324,6 +326,13 @@ impl fmt::Debug for IncomingPacket {
 }
 
 impl IncomingPacket {
+    /// How it got here.
+    pub fn path(&self) -> FirstPacket {
+        FirstPacket {
+            from: self.from,
+            arrived_on: self.arrived_on,
+        }
+    }
     pub fn ack(&self) -> u32 {
         self.header.ack
     }

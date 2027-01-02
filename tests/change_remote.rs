@@ -160,6 +160,50 @@ async fn a_remote_that_has_not_moved_yet_is_still_heard() -> io::Result<()> {
     Ok(())
 }
 
+/// The remote reaches another socket of ours before we know about it. What it sends there arrives, and
+/// says where to move to.
+#[tokio::test]
+async fn a_remote_that_moves_first_is_heard_and_can_be_followed() -> io::Result<()> {
+    let (main, punched) = (UdxSocket::bind(LOOPBACK)?, UdxSocket::bind(LOOPBACK)?);
+    punched.share_streams_with(&main);
+    let (b_relayed, b_direct) = (UdxSocket::bind(LOOPBACK)?, UdxSocket::bind(LOOPBACK)?);
+    let relay = Relay::start(main.local_addr()?, b_relayed.local_addr()?)?;
+    let mut a = punched
+        .create_stream(A)?
+        .connect_on(&main, relay.address, RELAY_FOR_A)?;
+    let mut b = b_relayed.connect(relay.address, B, RELAY_FOR_B)?;
+    b.write_all(b"relayed").await?;
+    assert_eq!(read(&mut a, 7).await?, b"relayed");
+    let moved = |a: &UdxStream| {
+        let a = a.clone();
+        std::future::poll_fn(move |cx| a.poll_first_packet_on_another_path(cx))
+    };
+    let waiting = tokio::spawn(moved(&a));
+    tokio::task::yield_now().await;
+
+    b.change_remote(&b_direct, punched.local_addr()?, A)?;
+    b.write_all(b"direct").await?;
+    assert_eq!(read(&mut a, 6).await?, b"direct");
+    let first = tokio::time::timeout(Duration::from_secs(1), waiting)
+        .await
+        .expect("nobody was told")
+        .unwrap()?;
+    assert_eq!(first.from, b_direct.local_addr()?);
+    assert_eq!(first.arrived_on, punched.id());
+
+    a.change_remote(&punched, first.from, B)?;
+    drop(relay);
+    a.write_all(b"followed").await?;
+    assert_eq!(read(&mut b, 8).await?, b"followed");
+
+    let waiting = tokio::spawn(moved(&a));
+    tokio::task::yield_now().await;
+    drop(a.close());
+    let ended = tokio::time::timeout(Duration::from_secs(1), waiting).await;
+    assert!(ended.expect("nobody was told").unwrap().is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_stream_that_moved_back_and_ended_frees_its_sockets() -> io::Result<()> {
     let (first, second) = (UdxSocket::bind(LOOPBACK)?, UdxSocket::bind(LOOPBACK)?);

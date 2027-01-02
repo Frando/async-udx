@@ -14,8 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `UdxStream::change_remote`: move a connected stream to another address, remote stream id and socket,
   without losing data, as libudx's `udx_stream_change_remote` does. A connection made through a relay
   can then go on directly.
+- `UdxStream::poll_first_packet_on_another_path`: says when the remote has moved first, and where to, so
+  that `change_remote` can follow it.
 
 ### Changed
+
+- Sockets that share streams (`UdxSocket::share_streams_with`) now do so for connected streams too, as
+  in libudx. It was only for half-open ones.
 
 ### Fixed
 

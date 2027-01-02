@@ -26,7 +26,7 @@ use crate::constants::{
 use crate::error::UdxError;
 use crate::mutex::{Mutex, MutexGuard};
 use crate::packet::{Header, IncomingPacket, Packet, PacketRef, PacketSet, read_u32_le};
-use crate::socket::{EventIncoming, UdxSocket};
+use crate::socket::{EventIncoming, FirstPacket, UdxSocket, UdxSocketId, UdxSocketInner};
 use crate::udp::UdpState;
 
 /// Initial slow-start threshold. Lowered to half the data in flight on every loss.
@@ -133,8 +133,7 @@ impl UdxStream {
     pub(crate) fn connect(
         recv_tx: WeakSender<EventIncoming>,
         recv_rx: Receiver<EventIncoming>,
-        send_tx: Sender<EventOutgoing>,
-        udp_state: Arc<UdpState>,
+        socket: &UdxSocketInner,
         dest: SocketAddr,
         remote_id: u32,
         local_id: u32,
@@ -143,6 +142,9 @@ impl UdxStream {
         let stream = UdxStreamInner {
             recv_tx,
             recv_rx,
+            socket_id: socket.id,
+            first_packet_on_another_path: None,
+            another_path_waker: None,
             earlier_sockets: Vec::new(),
             remote_id,
             local_id,
@@ -163,7 +165,7 @@ impl UdxStream {
             loss_probe_timeout: Box::pin(tokio::time::sleep(rto)),
             loss_probes_without_progress: 0,
             has_rtt_sample: false,
-            send_tx,
+            send_tx: socket.send_tx.clone(),
             send_queue: VecDeque::new(),
             outgoing: HashMap::new(),
             incoming: BTreeMap::new(),
@@ -177,7 +179,7 @@ impl UdxStream {
             on_close: None,
             stats: Default::default(),
             state: StreamState::Open,
-            udp_state,
+            udp_state: socket.udp_state.clone(),
             on_firewall: None,
             // out_of_order: 0,
         };
@@ -220,13 +222,31 @@ impl UdxStream {
         })?;
         socket.receive_for(stream.local_id, recv_tx)?;
         debug!(lid = stream.local_id, rid = stream.remote_id, from = %stream.remote_addr, to = %dest, to_rid = remote_id, "change remote");
-        stream.move_to(
-            socket.send_tx.clone(),
-            socket.udp_state.clone(),
-            dest,
-            remote_id,
-        );
+        stream.move_to(&socket, dest, remote_id);
         Ok(())
+    }
+
+    /// The first packet that came another way than this stream sends: from another address, or to
+    /// another socket of the group ([`UdxSocket::share_streams_with`]). It means that the remote has
+    /// moved, and [`Self::change_remote`] follows it. libudx gives JS the same through the stream's
+    /// `firewall` hook.
+    ///
+    /// After a move, packets that were still on their way on the old path are reported too.
+    ///
+    /// An error if the stream has ended.
+    pub fn poll_first_packet_on_another_path(
+        &self,
+        cx: &Context<'_>,
+    ) -> Poll<io::Result<FirstPacket>> {
+        let mut stream = self.lock("UdxStream::poll_first_packet_on_another_path");
+        if let Some(error) = &stream.error {
+            return Poll::Ready(Err(error.clone().into()));
+        }
+        if let Some(packet) = stream.first_packet_on_another_path {
+            return Poll::Ready(Ok(packet));
+        }
+        stream.another_path_waker = Some(cx.waker().clone());
+        Poll::Pending
     }
 
     pub fn close(&self) -> impl Future<Output = ()> {
@@ -290,6 +310,11 @@ impl AsyncWrite for UdxStream {
 pub(crate) struct UdxStreamInner {
     /// To the socket it sends from.
     send_tx: Sender<EventOutgoing>,
+    socket_id: UdxSocketId,
+    /// Since it last moved, if it did.
+    first_packet_on_another_path: Option<FirstPacket>,
+    /// Whoever is waiting in [`UdxStream::poll_first_packet_on_another_path`].
+    another_path_waker: Option<Waker>,
     /// To the sockets it sent from before [`UdxStream::change_remote`], which still receive for it.
     earlier_sockets: Vec<Sender<EventOutgoing>>,
     /// For another socket to receive with. Weak, so that `recv_rx` ends with the sockets.
@@ -406,21 +431,17 @@ impl UdxStreamInner {
         Packet::new(dest, header, body)
     }
 
-    /// Send everything from now on with the socket of `send_tx`, to stream `remote_id` at `dest`.
-    fn move_to(
-        &mut self,
-        send_tx: Sender<EventOutgoing>,
-        udp_state: Arc<UdpState>,
-        dest: SocketAddr,
-        remote_id: u32,
-    ) {
+    /// Send everything from now on with `socket`, to stream `remote_id` at `dest`.
+    fn move_to(&mut self, socket: &UdxSocketInner, dest: SocketAddr, remote_id: u32) {
         self.earlier_sockets
-            .retain(|earlier| !earlier.same_channel(&send_tx));
-        let previous = std::mem::replace(&mut self.send_tx, send_tx);
+            .retain(|earlier| !earlier.same_channel(&socket.send_tx));
+        let previous = std::mem::replace(&mut self.send_tx, socket.send_tx.clone());
         if !previous.same_channel(&self.send_tx) {
             self.earlier_sockets.push(previous);
         }
-        self.udp_state = udp_state;
+        self.socket_id = socket.id;
+        self.first_packet_on_another_path = None;
+        self.udp_state = socket.udp_state.clone();
         self.remote_addr = dest;
         self.remote_id = remote_id;
 
@@ -461,6 +482,9 @@ impl UdxStreamInner {
             waker.wake();
         }
         if let Some(waker) = self.write_waker.take() {
+            waker.wake();
+        }
+        if let Some(waker) = self.another_path_waker.take() {
             waker.wake();
         }
         self.wake_driver();
@@ -995,6 +1019,17 @@ impl UdxStreamInner {
         }
 
         self.stats.rx_packets += 1;
+
+        let path = packet.path();
+        if (path.from, path.arrived_on) != (self.remote_addr, self.socket_id)
+            && self.first_packet_on_another_path.is_none()
+        {
+            debug!(lid = self.local_id, from = %path.from, "a packet on another path");
+            self.first_packet_on_another_path = Some(path);
+            if let Some(waker) = self.another_path_waker.take() {
+                waker.wake();
+            }
+        }
 
         // TODO: Support relay
         // if (stream->relay_to) return relay_packet(stream, buf, buf_len, type, seq, ack);
